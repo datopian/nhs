@@ -12,7 +12,7 @@ from ckan.plugins.toolkit import (
     ObjectNotFound, NotAuthorized, get_action, _, request,
     abort, render, c, h, check_access
 )
-from ckan.common import request
+from ckan.common import request, current_user
 import ckan.lib.plugins
 import ckan.model as model
 from ckan.common import config
@@ -575,4 +575,103 @@ class ExtractActivityAPI(MethodView):
             iter_csv(), 
             mimetype="text/csv", 
             headers={"Content-Disposition": "attachment; filename=activity_extract.csv"}
+        )
+
+
+class ExtractAircanErrorsAPI(MethodView):
+    """CSV of resources whose latest AirCan run ended in an error (ODP #280).
+
+    A CSV front end to the ``aircan_error_list`` action from ckanext-aircan, so
+    it takes the same filters (``since``, ``organization``,
+    ``exclude_organization``) and the same access rules: sysadmins get every
+    resource, other logged-in users only the themes they can edit.
+    """
+    # Rows requested from aircan_error_list per call (its maximum).
+    page_size = 1000
+    filter_params = ('since', 'organization', 'exclude_organization')
+
+    def get(self):
+        # current_user, not c.userobj: on CKAN 2.11 c.userobj is not set, and
+        # without auth_user_obj non-sysadmins are refused as anonymous.
+        context = {
+            'model': model,
+            'session': model.Session,
+            'user': current_user.name,
+            'auth_user_obj': current_user,
+        }
+        filters = {}
+        for key in self.filter_params:
+            # Accept both ?organization=a,b and ?organization=a&organization=b
+            values = [v for v in request.args.getlist(key) if v]
+            if values:
+                filters[key] = ','.join(values)
+
+        def fetch(offset):
+            return get_action('aircan_error_list')(
+                dict(context), dict(filters, limit=self.page_size, offset=offset)
+            )
+
+        # Fetch the first page before streaming, so bad parameters and missing
+        # permissions get a proper error status instead of a broken download.
+        try:
+            first_page = fetch(0)
+        except NotAuthorized:
+            abort(403, _('Unauthorized'))
+        except tk.ValidationError as e:
+            details = '; '.join(
+                '{}: {}'.format(field, ' '.join(messages) if isinstance(messages, list) else messages)
+                for field, messages in e.error_dict.items()
+            )
+            abort(400, details or str(e))
+
+        def iter_csv():
+            output = io.StringIO()
+            writer = csv.writer(output)
+            writer.writerow([
+                'Last updated (UTC)', 'Theme', 'Dataset', 'Resource',
+                'Error message', 'Last log message', 'Dataset URL',
+                'Resource URL', 'Private', 'Resource ID',
+            ])
+            yield output.getvalue()
+            output.seek(0)
+            output.truncate(0)
+
+            page, offset, rows_written = first_page, 0, 0
+            try:
+                while True:
+                    for row in page['results']:
+                        # Names, titles and messages carry user-supplied or
+                        # upstream text, so neutralise them for spreadsheets.
+                        writer.writerow([
+                            row.get('last_updated') or '',
+                            _csv_safe(row.get('organization_title') or row.get('organization') or ''),
+                            _csv_safe(row.get('package_title') or row.get('package_name') or ''),
+                            _csv_safe(row.get('resource_name') or ''),
+                            _csv_safe(row.get('error_message') or ''),
+                            _csv_safe(row.get('last_log_message') or ''),
+                            row.get('package_url') or '',
+                            row.get('resource_url') or '',
+                            'Y' if row.get('private') else 'N',
+                            row.get('resource_id') or '',
+                        ])
+                        rows_written += 1
+                        yield output.getvalue()
+                        output.seek(0)
+                        output.truncate(0)
+                    offset += self.page_size
+                    if not page['results'] or offset >= page['count']:
+                        break
+                    page = fetch(offset)
+            except Exception:
+                # The header is already sent, so re-raise to make the download
+                # fail visibly instead of looking like a short, valid CSV.
+                log.exception('AirCan error extract failed after %s rows', rows_written)
+                raise
+
+            log.info('AirCan error extract streamed %s rows', rows_written)
+
+        return Response(
+            iter_csv(),
+            mimetype="text/csv",
+            headers={"Content-Disposition": "attachment; filename=aircan_errors_extract.csv"}
         )
