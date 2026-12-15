@@ -78,14 +78,24 @@ ORDER BY day, identity, auth_method
 """
 
 
+_parsed = ("", frozenset())  # (raw config value, parsed names), refreshed when the value changes
+
+
 def tracked_identities():
-    """The named accounts we keep per-identity counts for (lower case)."""
+    """The named accounts we keep per-identity counts for (lower case).
+
+    Called on every request, so the parsed list is cached until the config
+    value changes (and invalid names are warned about once, not every time).
+    """
+    global _parsed
     raw = config.get(CONFIG_KEY) or DEFAULT_TRACKED
-    names = {n.strip().lower() for n in re.split(r"[\s,]+", raw) if n.strip()}
-    valid = {n for n in names if _VALID_IDENTITY.match(n)}
-    if valid != names:
-        log.warning("Ignoring invalid names in %s: %s", CONFIG_KEY, sorted(names - valid))
-    return frozenset(valid)
+    if raw != _parsed[0]:
+        names = {n.strip().lower() for n in re.split(r"[\s,]+", raw) if n.strip()}
+        valid = {n for n in names if _VALID_IDENTITY.match(n)}
+        if valid != names:
+            log.warning("Ignoring invalid names in %s: %s", CONFIG_KEY, sorted(names - valid))
+        _parsed = (raw, frozenset(valid))
+    return _parsed[1]
 
 
 def classify(user, has_auth_header):

@@ -62,6 +62,19 @@ class TestClassify(object):
         )
         assert tracked_identities() == frozenset({"opendata", "upper-ok"})
 
+    def test_parsed_list_is_cached_and_follows_config_changes(self, monkeypatch):
+        first = tracked_identities()
+        assert tracked_identities() is first  # same object: not re-parsed per request
+        monkeypatch.setitem(config, access_stats.CONFIG_KEY, "someone-new")
+        assert tracked_identities() == frozenset({"someone-new"})
+
+    def test_invalid_names_are_warned_about_once(self, monkeypatch, caplog):
+        monkeypatch.setitem(config, access_stats.CONFIG_KEY, "good-name bad;name")
+        with caplog.at_level("WARNING", logger="ckanext.nhs.access_stats"):
+            for _ in range(5):
+                tracked_identities()
+        assert len([r for r in caplog.records if "Ignoring invalid names" in r.message]) <= 1
+
     def test_is_internal(self):
         assert is_internal("opendata")
         assert not is_internal("someone-else")

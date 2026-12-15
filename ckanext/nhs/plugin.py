@@ -182,9 +182,21 @@ class NHSPlugin(plugins.SingletonPlugin, DefaultTranslation):
     plugins.implements(plugins.IFacets, inherit=True)
     plugins.implements(plugins.IBlueprint)
     plugins.implements(plugins.IMiddleware)
+    plugins.implements(plugins.IConfigDeclaration)
     plugins.implements(plugins.IValidators)
     plugins.implements(plugins.IAuthFunctions)
     plugins.implements(plugins.IActions)
+
+    # IConfigDeclaration
+    def declare_config_options(self, declaration, key):
+        # Declared so reading it is silent: CKAN logs a warning on every
+        # config.get() of an undeclared option, which here is once per request.
+        declaration.declare(
+            key.ckanext.nhs.access_tracked_identities, access_stats.DEFAULT_TRACKED
+        ).set_description(
+            "Space or comma separated user names that /api/extract-access "
+            "counts by name (ODP #257); all other users share three buckets."
+        )
 
     # IMiddleware
     def make_middleware(self, app, config):
