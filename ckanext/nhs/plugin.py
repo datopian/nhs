@@ -1,7 +1,7 @@
 from flask import Blueprint
 import ckan.plugins as plugins
 import ckan.plugins.toolkit as toolkit
-from ckanext.nhs import helpers
+from ckanext.nhs import access_stats, helpers
 from ckanext.nhs.following import follow_group
 from ckan.lib.plugins import DefaultTranslation
 from ckan.views.group import register_group_plugin_rules
@@ -16,6 +16,7 @@ from ckanext.nhs.controller import (
     ExtractUsersAPI,
     ExtractActivityAPI,
     ExtractAircanErrorsAPI,
+    ExtractAccessAPI,
 )
 from ckanext.nhs import validators
 from flask import copy_current_request_context, redirect
@@ -31,6 +32,8 @@ import ckan.logic as logic
 import datetime
 from ckan.common import ungettext
 import logging
+import re
+from urllib.parse import quote
 import ckan.authz as authz
 from ckan.common import _
 from pathlib import Path
@@ -77,22 +80,62 @@ def _resolve_identity(user, has_auth_header):
     return ("anonymous", "anonymous")
 
 
+def _log_safe(value):
+    """Make a request-controlled value safe to write into one log line.
+
+    ``request.path`` is URL-decoded, so a request for ``/x%0Aidentity=admin``
+    would otherwise put a second, forged "identity=admin" line into the access
+    log this report is built from. Percent-encoding anything outside printable
+    ASCII (newlines, spaces, control and non-ASCII characters) keeps it to one
+    line and leaves ordinary paths unchanged.
+    """
+    return quote(str(value), safe="/:@!$&'()*+,;=-._~")
+
+
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
+
+
+class RejectControlCharsInPath(object):
+    """WSGI wrapper: answer 400 when the URL path holds control characters.
+
+    The server hands us the URL-decoded path, and CKAN core writes it unchanged
+    into its own request log ("... render time ..."), so ``/x%0Aidentity=admin``
+    would put a forged line in the logs (ODP #257). No real request has a
+    newline, tab or other control character in its path, so it is refused
+    before Flask, core or our hook can log it.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    def __call__(self, environ, start_response):
+        if _CONTROL_CHARS.search(environ.get("PATH_INFO", "")):
+            body = b"Bad request"
+            start_response("400 Bad Request", [
+                ("Content-Type", "text/plain; charset=utf-8"),
+                ("Content-Length", str(len(body))),
+            ])
+            return [body]
+        return self.app(environ, start_response)
+
+
 def _log_request_identity(response):
     """Flask after_app_request hook: tag every request with who made it."""
     try:
         if _is_static_asset(toolkit.request.path):
             return response
-        identity, auth_method = _resolve_identity(
-            toolkit.g.user, bool(toolkit.request.headers.get("Authorization"))
-        )
+        has_auth_header = bool(toolkit.request.headers.get("Authorization"))
+        identity, auth_method = _resolve_identity(toolkit.g.user, has_auth_header)
         access_log.info(
             "identity=%s auth_method=%s method=%s path=%s status=%s",
-            identity,
+            _log_safe(identity),
             auth_method,
             toolkit.request.method,
-            toolkit.request.path,
+            _log_safe(toolkit.request.path),
             response.status_code,
         )
+        # Daily per-identity summary behind /api/extract-access (ODP #257).
+        access_stats.record(toolkit.g.user, has_auth_header, response.status_code)
     except Exception:
         log.exception("Failed to record request identity for access log")
     return response
@@ -138,9 +181,18 @@ class NHSPlugin(plugins.SingletonPlugin, DefaultTranslation):
     plugins.implements(plugins.IResourceController, inherit=True)
     plugins.implements(plugins.IFacets, inherit=True)
     plugins.implements(plugins.IBlueprint)
+    plugins.implements(plugins.IMiddleware)
     plugins.implements(plugins.IValidators)
     plugins.implements(plugins.IAuthFunctions)
     plugins.implements(plugins.IActions)
+
+    # IMiddleware
+    def make_middleware(self, app, config):
+        app.wsgi_app = RejectControlCharsInPath(app.wsgi_app)
+        return app
+
+    def make_error_log_middleware(self, app, config):
+        return app
 
     # IConfigurer
     def update_config(self, config_):
@@ -237,6 +289,11 @@ class NHSPlugin(plugins.SingletonPlugin, DefaultTranslation):
         blueprint.add_url_rule(
             "/api/extract-activity",
             view_func=ExtractActivityAPI.as_view("extract_activity_api"),
+        )
+
+        blueprint.add_url_rule(
+            "/api/extract-access",
+            view_func=ExtractAccessAPI.as_view("extract_access_api"),
         )
 
         blueprint.add_url_rule(

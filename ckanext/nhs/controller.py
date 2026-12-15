@@ -16,6 +16,7 @@ from ckan.common import request, current_user
 import ckan.lib.plugins
 import ckan.model as model
 from ckan.common import config
+from ckanext.nhs import access_stats
 from ckanext.nhs.mailer import mail_dataset_report
 from flask import redirect, Response
 from ckanext.activity.model import Activity
@@ -674,4 +675,94 @@ class ExtractAircanErrorsAPI(MethodView):
             iter_csv(),
             mimetype="text/csv",
             headers={"Content-Disposition": "attachment; filename=aircan_errors_extract.csv"}
+        )
+
+
+class ExtractAccessAPI(MethodView):
+    """CSV of daily request counts per identity (ODP #257).
+
+    One row per day, identity and way of connecting (website session or API
+    token). The team's own accounts (``ckanext.nhs.access_tracked_identities``)
+    appear by name and are marked internal; everyone else is summed into three
+    shared rows, so subtracting the internal rows from the total gives the
+    outside traffic without per-person history for the public.
+
+    Sysadmins only. ``since`` and ``until`` are dates (YYYY-MM-DD) and both
+    days are included. Defaults: the first of this month until today (UTC).
+    """
+    max_days = 400
+    connected_as = {
+        access_stats.SESSION: 'Website (signed in)',
+        access_stats.TOKEN: 'API token',
+        access_stats.ANONYMOUS_METHOD: 'Not signed in',
+    }
+
+    def _parse_date(self, name, default):
+        raw = request.args.get(name)
+        if not raw:
+            return default
+        try:
+            return datetime.date.fromisoformat(raw.strip())
+        except ValueError:
+            abort(400, "Invalid '{}' date. Use YYYY-MM-DD".format(name))
+
+    def get(self):
+        # CKAN's own switch for "do not let shared caches keep this": without
+        # it core adds "public, max-age=..." to every response, including this
+        # private data and its 403s.
+        request.environ['__no_cache__'] = True
+        context = {
+            'model': model,
+            'session': model.Session,
+            'user': current_user.name,
+            'auth_user_obj': current_user,
+        }
+        try:
+            check_access('sysadmin', context)
+        except NotAuthorized:
+            abort(403, _('Unauthorized'))
+
+        today = datetime.datetime.utcnow().date()
+        until = self._parse_date('until', today)
+        since = self._parse_date('since', until.replace(day=1))
+        if since > until:
+            abort(400, "'since' must not be after 'until'")
+        if (until - since).days > self.max_days:
+            abort(400, 'The range is limited to {} days'.format(self.max_days))
+
+        # Include what this process has counted but not saved yet; other pods
+        # are at most a minute behind.
+        access_stats.counter.flush()
+        try:
+            rows = access_stats.counter.rows(since, until)
+        except Exception:
+            log.exception('Access extract failed for %s..%s', since, until)
+            abort(500, _('Could not read the access summary'))
+
+        def iter_csv():
+            output = io.StringIO()
+            writer = csv.writer(output)
+            writer.writerow([
+                'Date (UTC)', 'Identity', 'Internal (Y/N)', 'Connected as',
+                'Requests', 'Errors (4xx/5xx)',
+            ])
+            for row in rows:
+                writer.writerow([
+                    row['day'].isoformat(),
+                    _csv_safe(row['identity']),
+                    'Y' if access_stats.is_internal(row['identity']) else 'N',
+                    self.connected_as.get(row['auth_method'], row['auth_method']),
+                    row['requests'],
+                    row['errors'],
+                ])
+            yield output.getvalue()
+
+        return Response(
+            iter_csv(),
+            mimetype='text/csv',
+            headers={
+                'Content-Disposition': 'attachment; filename=access_extract.csv',
+                # Private data behind a shared cache: never store or reuse it.
+                'Cache-Control': 'no-store, private',
+            },
         )
